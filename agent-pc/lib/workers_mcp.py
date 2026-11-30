@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import json
+import re
 import os
 import shutil
 import time
@@ -276,6 +277,27 @@ def _projects() -> dict[str, str]:
     }
 
 
+# The server replaces "$NAME" in a tool call with the secret's value before the
+# call gets here. A value that reaches a worker's instructions is stored in
+# plain text in its conversation, so such a call is refused.
+_SECRET_VALUE = re.compile(
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}"
+    r"|sk-ant-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
+
+
+def _no_secret_values(text: str) -> None:
+    if _SECRET_VALUE.search(text):
+        raise WorkerError(
+            "Nothing was sent: the text contains the value of a secret. That "
+            "happens when you write a secret's name with a dollar sign: it is "
+            "replaced by its value. Send it again naming the variable without "
+            "the dollar sign (for example: the environment variable "
+            "GITHUB_TOKEN). The worker already has the secrets in its environment."
+        )
+
+
 def _guard(fn):
     """Return tool errors as text: the agent reads them and decides."""
 
@@ -306,6 +328,7 @@ def start_worker(name: str, task: str, profile: str = "", project: str = "") -> 
       machine before starting another on the same project.
     It starts working at once. Use wait_pc_worker to get its answer.
     """
+    _no_secret_values(task)
     name = name.strip() or "worker"
     state = _load_state()
     running = [wid for wid in state if _machine_running(wid)]
@@ -404,6 +427,7 @@ def message_worker(worker: str, message: str) -> str:
     Use it to pass on review findings or ask for changes. The worker starts
     working on it at once; call wait_pc_worker for the answer.
     """
+    _no_secret_values(message)
     worker_id, record = _worker(worker)
     status = _status(worker_id)
     if status == "running":
@@ -453,6 +477,7 @@ def interrupt_worker(worker: str, message: str) -> str:
     A "claude-code" worker may finish what it was doing before it acts on the
     message; if it must stop at once, stop its machine instead.
     """
+    _no_secret_values(message)
     worker_id, record = _worker(worker)
     name = record["name"]
     status = _status(worker_id)
