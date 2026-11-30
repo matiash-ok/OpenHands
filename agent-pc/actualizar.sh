@@ -27,6 +27,21 @@ if ! docker image inspect agente-pc:latest >/dev/null 2>&1; then
   echo "== Falta la imagen agente-pc:latest; armandola de nuevo"
   docker build -t agente-pc:latest "$DIR/imagen"
 fi
+# Registro de quien borra imagenes de Docker: journalctl -u agente-pc-eventos
+cat > /etc/systemd/system/agente-pc-eventos.service <<'UNIT'
+[Unit]
+Description=agente-pc: registro de imagenes de Docker borradas
+After=docker.service
+Requires=docker.service
+[Service]
+ExecStart=/usr/bin/docker events --filter type=image --filter event=delete --filter event=untag
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now agente-pc-eventos >/dev/null 2>&1 || echo "!! No arranco agente-pc-eventos"
 agente-pc start
 agente-pc configurar
 echo "== Prueba: arrancar una maquina de agente"

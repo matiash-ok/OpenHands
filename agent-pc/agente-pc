@@ -96,6 +96,12 @@ case "${1:-start}" in
       -v "$H:$H" -v "$H/.openhands:/home/openhands/.openhands" \
       -v "$ROOT/projects:/projects" -v "$LIB:$LIB:ro" \
       "$IMAGE" >/dev/null
+    # Guardian de la imagen de los agentes: mientras este contenedor corre,
+    # ninguna limpieza de Docker (prune, rmi) puede borrar agente-pc:latest.
+    docker rm -f "$NAME-imagen" >/dev/null 2>&1 || true
+    docker run -d --name "$NAME-imagen" --restart unless-stopped --network none \
+      --memory 32m --entrypoint sleep agente-pc:latest infinity >/dev/null \
+      || echo "!! Falta la imagen agente-pc:latest: correr actualizar.sh" >&2
     echo "Arrancando. Desde la laptop: ssh -L 8100:127.0.0.1:8100 <este-host>  ->  http://localhost:8100/canvas"
     echo "Clave: sudo agente-pc key" ;;
   stop)
