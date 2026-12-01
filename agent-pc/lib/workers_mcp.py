@@ -252,7 +252,14 @@ def _report(worker_id: str, name: str, status: str) -> str:
     answer = _final(worker_id) if status not in BUSY else ""
     lines = [f"worker: {name} ({worker_id})", f"status: {status}"]
     if status in BUSY:
-        lines.append("It is still working. Call wait_pc_worker again.")
+        # The elapsed time also keeps repeated answers different: OpenHands
+        # stops an agent that gets the same answer to the same call four times.
+        sent = _load_state().get(worker_id, {}).get("sent")
+        elapsed = f" ({int(time.time() - sent)} s on this turn)" if sent else ""
+        lines.append(
+            f"It is still working{elapsed}. That is normal for long tasks: "
+            "call wait_pc_worker again."
+        )
     elif answer:
         lines += ["its final message:", answer]
     else:
