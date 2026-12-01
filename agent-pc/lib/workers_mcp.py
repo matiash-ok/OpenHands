@@ -21,11 +21,14 @@ Environment:
 
 from __future__ import annotations
 
+import fcntl
 import functools
 import json
 import re
 import os
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -267,6 +270,165 @@ def _report(worker_id: str, name: str, status: str) -> str:
     return "\n".join(lines)
 
 
+def _activity(worker_id: str, count: int = 6) -> list[str]:
+    """What a worker did last, newest first: its latest commands and tool calls."""
+    try:
+        events = _request(
+            "GET",
+            f"/api/conversations/{worker_id}/events/search",
+            params={"limit": 60, "sort_order": "TIMESTAMP_DESC"},
+        ).json()["items"]
+    except (WorkerError, KeyError, ValueError):
+        return []
+    seen: list[str] = []
+    for event in events:
+        if event.get("kind") == "ACPToolCallEvent":
+            text = str(event.get("title") or "")
+        elif event.get("kind") == "ActionEvent":
+            action = event.get("action") or {}
+            detail = action.get("command") or action.get("path") or ""
+            text = f"{event.get('tool_name', '')} {detail}".strip()
+        else:
+            continue
+        text = _SECRET_VALUE.sub("<secret>", " ".join(text.split()))[:160]
+        if text and text not in seen:
+            seen.append(text)
+        if len(seen) >= count:
+            break
+    return seen
+
+
+def _caller(tool: str, worker_name: str) -> str | None:
+    """The coordinator conversation that is making this tool call, if it can
+    be told: it is running, has the coordinator profile, and its last action
+    is this call."""
+    try:
+        profiles = _request("GET", "/api/agent-profiles").json().get("profiles", [])
+        coordinator = {p["id"] for p in profiles if p.get("name") == "coordinator"}
+        items = _request(
+            "GET", "/api/conversations/search", params={"limit": 100}
+        ).json()["items"]
+        candidates = [
+            str(c["id"])
+            for c in items
+            if c.get("execution_status") == "running"
+            and (c.get("launched_agent_profile") or {}).get("agent_profile_id")
+            in coordinator
+            and WORKER_TAG not in (c.get("tags") or {})
+        ]
+        if len(candidates) <= 1:
+            return candidates[0] if candidates else None
+        for cid in candidates:
+            events = _request(
+                "GET",
+                f"/api/conversations/{cid}/events/search",
+                params={"limit": 10, "sort_order": "TIMESTAMP_DESC"},
+            ).json()["items"]
+            for event in events:
+                if event.get("kind") != "ActionEvent":
+                    continue
+                data = (event.get("action") or {}).get("data") or {}
+                if str(event.get("tool_name", "")).endswith(tool) and worker_name in (
+                    data.get("name"),
+                    data.get("worker"),
+                ):
+                    return cid
+                break  # only the latest action counts
+    except (WorkerError, KeyError, ValueError):
+        pass
+    return None
+
+
+def _watch(worker_id: str, worker_name: str, tool: str) -> str:
+    """Arrange for the coordinator to be told when this worker's turn ends.
+
+    Returns the sentence that tells the coordinator what to expect."""
+    caller = _caller(tool, worker_name)
+    if not caller:
+        return "Call wait_pc_worker to get its answer."
+    sent = _load_state().get(worker_id, {}).get("sent", 0)
+    try:
+        subprocess.Popen(
+            [sys.executable, __file__, "--notify", worker_id, caller, repr(sent)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return "Call wait_pc_worker to get its answer."
+    return (
+        "You will get a message in this conversation when it finishes: do not "
+        "wait for it. End your turn now, telling the user what is running."
+    )
+
+
+def _notify(worker_id: str, caller: str, sent: float) -> None:
+    """Runs on its own: when the worker's turn ends, post its result to the
+    coordinator conversation as a message, which wakes the coordinator."""
+
+    def current() -> dict[str, Any]:
+        return _load_state().get(worker_id, {})
+
+    time.sleep(SETTLE_SECONDS)
+    deadline = time.time() + 12 * 3600
+    while time.time() < deadline:
+        record = current()
+        # A newer message has its own watcher; a collected turn needs no notice.
+        if record.get("sent") != sent or record.get("collected") == sent:
+            return
+        try:
+            status = _raw_status(worker_id)
+        except WorkerError:
+            status = "running"  # the server may be restarting
+        if status not in BUSY:
+            break
+        time.sleep(POLL_SECONDS * 2)
+    else:
+        return
+    name = current().get("name", worker_id)
+    text = (
+        "[Automatic notice from the worker tools, not from the user]\n"
+        + _report(worker_id, name, status)
+    )
+    # One notice at a time, and only while the coordinator is not in a turn:
+    # a message that lands in the middle of a turn can break the conversation.
+    with open(STATE_FILE.with_suffix(".notify.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for _ in range(900):
+            try:
+                if _raw_status(caller) not in BUSY:
+                    break
+            except WorkerError:
+                pass
+            time.sleep(POLL_SECONDS)
+        record = current()
+        if record.get("sent") != sent or record.get("collected") == sent:
+            return
+        _request(
+            "POST",
+            f"/api/conversations/{caller}/events",
+            json={
+                "role": "user",
+                "content": [{"type": "text", "text": text}],
+                "run": True,
+            },
+            timeout=120.0,
+        )
+        state = _load_state()
+        if worker_id in state:
+            state[worker_id]["collected"] = sent
+            _save_state(state)
+        time.sleep(SETTLE_SECONDS)  # let that turn show as running
+
+
+def _collected(worker_id: str) -> None:
+    state = _load_state()
+    if worker_id in state:
+        state[worker_id]["collected"] = state[worker_id].get("sent")
+        _save_state(state)
+
+
 def _workspace(worker_id: str) -> Path:
     project = _load_state().get(worker_id, {}).get("project")
     if project:
@@ -399,7 +561,7 @@ def start_worker(name: str, task: str, profile: str = "", project: str = "") -> 
     where = f", with project {project} as its /workspace" if project else ""
     return (
         f"Started worker {name} ({worker_id}) in its own machine{where}. "
-        "It is working on the task. Call wait_pc_worker to get its answer."
+        "It is working on the task. " + _watch(worker_id, name, "start_pc_worker")
     )
 
 
@@ -416,15 +578,29 @@ def wait_worker(worker: str, max_wait_seconds: int = 240) -> str:
     while status in BUSY and time.monotonic() < deadline:
         time.sleep(POLL_SECONDS)
         status = _status(worker_id)
+    if status not in BUSY:
+        _collected(worker_id)
     return _report(worker_id, record["name"], status)
 
 
 def read_worker(worker: str) -> str:
-    """Return a worker's status and its latest final message, without waiting."""
+    """Return at once a worker's status, what it is doing right now (its latest
+    commands) and, when it is not working, its latest final message. Use it to
+    answer the user when they ask how things are going."""
     worker_id, record = _worker(worker)
     status = _status(worker_id)
     answer = _final(worker_id)
     text = f"worker: {record['name']} ({worker_id})\nstatus: {status}"
+    sent = record.get("sent")
+    if status in BUSY and sent:
+        text += f"\nworking on this turn for {int((time.time() - sent) / 60)} min"
+    activity = _activity(worker_id)
+    if activity:
+        text += "\nlatest activity, newest first:\n" + "\n".join(
+            f"- {line}" for line in activity
+        )
+    if status in BUSY:
+        return text
     return f"{text}\nits latest final message:\n{answer}" if answer else text
 
 
@@ -467,9 +643,8 @@ def message_worker(worker: str, message: str) -> str:
         if woken
         else ""
     )
-    return (
-        f"Message delivered to {record['name']}.{note} Call wait_pc_worker for "
-        "its answer."
+    return f"Message delivered to {record['name']}.{note} " + _watch(
+        worker_id, record["name"], "message_pc_worker"
     )
 
 
@@ -528,9 +703,8 @@ def interrupt_worker(worker: str, message: str) -> str:
         timeout=280.0,
     )
     _mark_sent(worker_id)
-    return (
-        f"{name} interrupted ({how}) and given the message. Call wait_pc_worker "
-        "for its answer."
+    return f"{name} interrupted ({how}) and given the message. " + _watch(
+        worker_id, name, "interrupt_pc_worker"
     )
 
 
@@ -633,4 +807,7 @@ if _key() is not None:
         mcp.tool(_guard(tool), name=tool.__name__.replace("worker", "pc_worker"))
 
 if __name__ == "__main__":
-    mcp.run()
+    if len(sys.argv) == 5 and sys.argv[1] == "--notify":
+        _notify(sys.argv[2], sys.argv[3], float(sys.argv[4]))
+    else:
+        mcp.run()

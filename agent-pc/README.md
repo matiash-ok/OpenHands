@@ -95,13 +95,21 @@ The coordinator's tools:
 | Tool | What it does |
 | --- | --- |
 | `start_pc_worker(name, task, profile)` | New conversation in a new micro-VM, with the secrets stored in OpenHands that its profile may use. Empty `profile` is a general worker on the API key; `claude-code` is Claude Code on a Claude subscription (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret); `reviewer` is the code reviewer |
-| `wait_pc_worker(name)` | Waits (up to 4 minutes per call) for the worker to finish its turn |
-| `read_pc_worker(name)` | The worker's last answer |
+| `wait_pc_worker(name)` | Waits (up to 4 minutes per call) for the worker to finish its turn. A fallback: normally the coordinator does not wait |
+| `read_pc_worker(name)` | At once: the worker's status, its latest commands and its last answer |
 | `message_pc_worker(name, text)` | Sends the worker a follow-up |
 | `interrupt_pc_worker(name, text)` | Stops a worker that is still working and gives it a new instruction. A general worker stops after its current step; a `claude-code` worker may finish what it was doing first |
 | `copy_files(from, to)` | Copies one worker's workspace into another's (without `.git`, installed dependencies or caches) |
 | `stop_pc_worker(name)` | Stops the machine and frees its memory |
 | `list_pc_workers()` | Workers of this coordinator and their state |
+
+The coordinator does not block while a worker works. Starting, messaging or
+interrupting a worker launches a small watcher process; when the worker's turn
+ends, the watcher posts its result to the coordinator's conversation as an
+automatic notice, which wakes it. In between, the coordinator is idle, so you
+can ask it how things are going or tell it to change course. Watchers do not
+survive a restart of the central container: after one, tell the coordinator to
+read its workers.
 
 You can also start a `worker` or `reviewer` conversation yourself: choose
 **Micro-VM** as the workspace.
