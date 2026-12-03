@@ -94,7 +94,7 @@ The coordinator's tools:
 
 | Tool | What it does |
 | --- | --- |
-| `start_pc_worker(name, task, profile)` | New conversation in a new micro-VM, with the secrets stored in OpenHands that its profile may use. Empty `profile` is a general worker on the API key; `claude-code` is Claude Code on a Claude subscription (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret); `reviewer` is the code reviewer |
+| `start_pc_worker(name, task, profile, project, machine)` | New conversation in a new micro-VM (or, with `machine="container"`, a plain hardened container: lighter and faster, but no sudo, no Docker and no shared skills), with the secrets stored in OpenHands that its profile may use. Empty `profile` is a general worker on the API key; `claude-code` is Claude Code on a Claude subscription (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret); `reviewer` is the code reviewer |
 | `wait_pc_worker(name)` | Waits (up to 4 minutes per call) for the worker to finish its turn. A fallback: normally the coordinator does not wait |
 | `read_pc_worker(name)` | At once: the worker's status, its latest commands and its last answer |
 | `message_pc_worker(name, text)` | Sends the worker a follow-up |

@@ -52,6 +52,9 @@ RUNTIME_DATA = HOME / ".openhands" / "runtime-data"
 STATE_FILE = HOME / ".openhands" / "agente-pc-workers.json"
 WORKER_TAG = "agentepcworker"
 BUSY = {"running"}
+# start_pc_worker's `machine` -> the server's container isolation. Empty: the
+# server's default, which agente-pc sets to the micro-VM.
+MACHINES = {"vm": "", "container": "standard", "docker": "standard"}
 # A turn takes a moment to show as running after a message is delivered.
 SETTLE_SECONDS = 15.0
 POLL_SECONDS = 4.0
@@ -480,7 +483,9 @@ def _guard(fn):
     return wrapper
 
 
-def start_worker(name: str, task: str, profile: str = "", project: str = "") -> str:
+def start_worker(
+    name: str, task: str, profile: str = "", project: str = "", machine: str = ""
+) -> str:
     """Start a new worker: another agent in a machine of its own, with Docker.
 
     name: a short role name you will refer to it by, e.g. "coder" or "reviewer".
@@ -495,9 +500,20 @@ def start_worker(name: str, task: str, profile: str = "", project: str = "") -> 
       changes there stays in the project. Leave empty for an empty /workspace.
       Only one worker at a time can have a project: stop the first one's
       machine before starting another on the same project.
+    machine: "vm" (the default, also when left empty) is a micro-VM: the worker
+      has sudo and its own Docker, and takes about 4 GB of memory. "container"
+      is a plain container: it starts faster and is lighter, but the worker
+      has no sudo, cannot install system packages, cannot run Docker and does
+      not have the shared skills (so no review-pr). Use "container" only when
+      the user asks for it or for work that needs none of that (reading code,
+      editing files, running tests that need no services).
     It starts working at once. Use wait_pc_worker to get its answer.
     """
     _no_secret_values(task)
+    kind = machine.strip().lower() or "vm"
+    if kind not in MACHINES:
+        raise WorkerError('machine must be "vm" or "container".')
+    kind = "vm" if kind == "vm" else "container"
     name = name.strip() or "worker"
     state = _load_state()
     running = [wid for wid in state if _machine_running(wid)]
@@ -546,8 +562,9 @@ def start_worker(name: str, task: str, profile: str = "", project: str = "") -> 
             "run": True,
         },
     }
-    if WORKER_ISOLATION:
-        body["container"] = {"isolation": WORKER_ISOLATION}
+    isolation = MACHINES[kind] or WORKER_ISOLATION
+    if isolation:
+        body["container"] = {"isolation": isolation}
     info = _request("POST", "/api/conversations", json=body, timeout=280.0).json()
     worker_id = str(info["id"])
     try:
@@ -559,8 +576,9 @@ def start_worker(name: str, task: str, profile: str = "", project: str = "") -> 
     _save_state(state)  # keeps a freed name freed
     _mark_sent(worker_id, name=name, project=working_dir if project else "")
     where = f", with project {project} as its /workspace" if project else ""
+    what = "micro-VM" if kind == "vm" else "container (no sudo, no Docker)"
     return (
-        f"Started worker {name} ({worker_id}) in its own machine{where}. "
+        f"Started worker {name} ({worker_id}) in its own {what}{where}. "
         "It is working on the task. " + _watch(worker_id, name, "start_pc_worker")
     )
 
